@@ -1,12 +1,12 @@
 # PipeChannels.jl
 
-A lock-free single-producer single-consumer (SPSC) channel for Julia.
+A single-producer single-consumer (SPSC) channel for Julia, with a lock-free, allocation-free fast path.
 
 ## Why PipeChannels?
 
 Julia's built-in `Channel` type is excellent for general-purpose concurrent programming, but it allocates memory on every `put!` and `take!` operation due to its task scheduling and condition variable infrastructure. This is usually fine, but in **real-time applications** where consistent latency matters (such as SDR signal processing, audio processing, or high-frequency trading), these allocations can trigger garbage collection pauses at unpredictable times.
 
-`PipeChannel` solves this by using a lock-free ring buffer with atomic operations. The trade-off is that it only supports **exactly one producer thread and one consumer thread** - but for many streaming pipelines, this is exactly the pattern you need.
+`PipeChannel` solves this by using a ring buffer with atomic operations: as long as neither side has to wait, `put!` and `take!` take no locks and allocate nothing. A side that has to wait, because the buffer is full or empty, spins briefly and then blocks, so it uses no CPU while it waits. The trade-off is that it only supports **exactly one producer thread and one consumer thread** - but for many streaming pipelines, this is exactly the pattern you need.
 
 ### Performance
 
@@ -117,7 +117,7 @@ end
     `PipeChannel` is designed for exactly **one producer thread** and **one consumer thread**.
     Using multiple producers or multiple consumers will cause data races and undefined behavior.
 
-This constraint enables the lock-free implementation that provides zero-allocation performance.
+This constraint enables the lock-free fast path that provides zero-allocation performance.
 
 ## Contents
 

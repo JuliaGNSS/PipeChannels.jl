@@ -45,6 +45,15 @@ for buf_size in PIPECHANNEL_BUFFER_SIZES
     )
 end
 
+# Same as above, but with both sides started by `@async` (see benchmarks.jl)
+for buf_size in PIPECHANNEL_BUFFER_SIZES
+    SUITE["pipechannel"]["async buffer=$buf_size"] = @benchmarkable(
+        run_async_benchmark!(ch, PIPECHANNEL_NUM_ITEMS),
+        setup = (ch = setup_pipechannel_benchmark($buf_size)),
+        evals = 1
+    )
+end
+
 # Benchmarks for individual put! and take! operations
 # Uses a large buffer so put!/take! don't block
 

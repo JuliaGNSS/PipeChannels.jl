@@ -5,12 +5,18 @@ export PipeChannel
 """
     PipeChannel{T}
 
-A lock-free single-producer single-consumer channel using a ring buffer.
+A single-producer single-consumer channel using a ring buffer.
 
 This implementation uses atomic operations for the head and tail indices,
-allowing one thread to write and another to read without any locks.
-This eliminates allocations in the hot path that would otherwise occur
-with Julia's Channel type.
+so that while neither side has to wait, one thread writes and another reads
+without taking any locks. This eliminates allocations in the hot path that
+would otherwise occur with Julia's Channel type.
+
+When `put!` finds the buffer full, or `take!`/`wait` find it empty, the task
+spins for a short, bounded time and then blocks on a condition variable until
+the other side makes progress or the channel is closed. A blocked task
+therefore uses no CPU. The lock is only taken on this slow path, and by the
+other side only while a task is blocked.
 
 The API matches Julia's `Channel`:
 - `put!` blocks when full, throws `InvalidStateException` when closed
@@ -26,6 +32,9 @@ The API matches Julia's `Channel`:
 - `capacity::Int`: Maximum number of elements (one slot reserved for full/empty detection)
 - `head::Threads.Atomic{Int}`: Write position (modified only by producer)
 - `tail::Threads.Atomic{Int}`: Read position (modified only by consumer)
+- `cond::Threads.Condition`: Signalled when `head` or `tail` advances while a task is
+  blocked, and on `close`
+- `waiters::Threads.Atomic{Int}`: Number of tasks blocked (or about to block) on `cond`
 
 # Thread Safety
 - Exactly ONE producer thread may call `put!`
@@ -52,13 +61,111 @@ mutable struct PipeChannel{T} <: AbstractChannel{T}
     tail::Threads.Atomic{Int}  # Read position (consumer only)
     closed::Threads.Atomic{Bool}
     excp::Union{Exception,Nothing}  # Exception from bound task
+    cond::Threads.Condition  # Blocked producer/consumer wait here
+    waiters::Threads.Atomic{Int}  # Tasks registered to wait on `cond`
 
     function PipeChannel{T}(capacity::Integer) where {T}
         capacity > 0 || throw(ArgumentError("Capacity must be positive"))
         # Allocate one extra slot to distinguish full from empty
         buffer = Vector{T}(undef, capacity + 1)
-        return new{T}(buffer, capacity + 1, Threads.Atomic{Int}(1), Threads.Atomic{Int}(1), Threads.Atomic{Bool}(false), nothing)
+        return new{T}(
+            buffer, capacity + 1, Threads.Atomic{Int}(1), Threads.Atomic{Int}(1),
+            Threads.Atomic{Bool}(false), nothing, Threads.Condition(), Threads.Atomic{Int}(0),
+        )
     end
+end
+
+# ============================================================================
+# Blocking
+# ============================================================================
+
+# How long a task waits actively before it blocks. Waiting actively keeps the
+# hand-off latency low when the other side is about to make progress; blocking
+# afterwards keeps a waiting task from occupying a thread.
+#
+# A task that can migrate between threads spins on the CPU's pause instruction
+# (`PAUSE_ITERATIONS`). It must not spin on `yield()`: every `yield()` from such
+# a task wakes idle worker threads, which then spin in the scheduler looking for
+# work, so a waiting task would keep nearly every thread busy.
+#
+# A sticky task (pinned to its thread, as `@async` tasks and the main task are)
+# and any task on a single thread spin on `yield()` instead
+# (`YIELD_ITERATIONS`): the other side may be queued on the same thread, and
+# pausing would keep it from running. Yielding from a sticky task re-queues it
+# on its own thread and wakes no other thread.
+#
+# `Ref`s so that tests can set them to 0, making every wait block. They are
+# only read on the slow path.
+const PAUSE_ITERATIONS = Ref(1000)
+const YIELD_ITERATIONS = Ref(100)
+
+# `wait_until(ready, ch)`:
+#
+# Return once `ready()` is `true`. `ready` must also return `true` once the
+# channel is closed, so that a blocked task wakes up on `close`.
+#
+# Waits actively for a bounded time, then blocks on `ch.cond`. The other side
+# calls `notify_waiters` after every index update.
+#
+# No wake-up can be lost: the waiter increments `waiters` and then re-checks
+# `ready()`, while the notifier publishes its index and then reads `waiters`.
+# A full fence on each side between its store and its load ensures that at
+# least one of them sees the other's write. If the notifier sees the waiter, it
+# takes the lock, which the waiter holds from registering until `wait` releases
+# it, so the notification cannot fall between the waiter's check and its `wait`.
+@inline function wait_until(ready::F, ch::PipeChannel) where {F}
+    if Threads.maxthreadid() > 1 && !current_task().sticky
+        for _ in 1:PAUSE_ITERATIONS[]
+            ready() && return nothing
+            ccall(:jl_cpu_pause, Cvoid, ())
+        end
+    else
+        for _ in 1:YIELD_ITERATIONS[]
+            ready() && return nothing
+            yield()
+        end
+    end
+    ready() && return nothing
+    block_until(ready, ch)
+    return nothing
+end
+
+@noinline function block_until(ready::F, ch::PipeChannel) where {F}
+    lock(ch.cond)
+    try
+        Threads.atomic_add!(ch.waiters, 1)
+        try
+            Threads.atomic_fence()
+            while !ready()
+                wait(ch.cond)
+            end
+        finally
+            Threads.atomic_sub!(ch.waiters, 1)
+        end
+    finally
+        unlock(ch.cond)
+    end
+    return nothing
+end
+
+# Called after advancing `head` or `tail`. Takes the lock only if a task is
+# blocked (or about to block), so the uncontended path stays lock-free.
+@inline function notify_waiters(ch::PipeChannel)
+    Threads.atomic_fence()
+    if ch.waiters[] > 0
+        wake_waiters(ch)
+    end
+    return nothing
+end
+
+@noinline function wake_waiters(ch::PipeChannel)
+    lock(ch.cond)
+    try
+        notify(ch.cond)
+    finally
+        unlock(ch.cond)
+    end
+    return nothing
 end
 
 """
@@ -80,6 +187,9 @@ If `excp` is provided, it will be stored and thrown on subsequent operations.
 function Base.close(ch::PipeChannel, excp::Exception=Base.closed_exception())
     ch.excp = excp
     ch.closed[] = true
+    # Wake blocked tasks so they observe `closed`. Unconditional: the lock
+    # orders this after any waiter's check, so no fence is needed.
+    wake_waiters(ch)
     return nothing
 end
 
@@ -224,8 +334,9 @@ function Base.wait(ch::PipeChannel)
         if ch.closed[] && ch.head[] == ch.tail[]
             check_closed_and_throw(ch)
         end
-        # Spin-wait
-        yield()
+        # Spin briefly, then block until data arrives or the channel closes
+        tail = ch.tail[]
+        wait_until(() -> ch.head[] != tail || ch.closed[], ch)
     end
 end
 
@@ -273,9 +384,10 @@ function Base.put!(ch::PipeChannel{T}, value::T) where {T}
         head = ch.head[]
         next_head = head == ch.capacity ? 1 : head + 1
 
-        # Check if buffer is full - spin-wait
+        # Buffer is full: spin briefly, then block until the consumer frees a
+        # slot or the channel closes
         if next_head == ch.tail[]
-            yield()
+            wait_until(() -> ch.tail[] != next_head || ch.closed[], ch)
             continue
         end
 
@@ -284,6 +396,7 @@ function Base.put!(ch::PipeChannel{T}, value::T) where {T}
 
         # Publish the write by advancing head
         ch.head[] = next_head
+        notify_waiters(ch)
 
         return value
     end
@@ -315,8 +428,8 @@ function Base.take!(ch::PipeChannel{T}) where {T}
             if ch.closed[] && tail == ch.head[]
                 check_closed_and_throw(ch)
             end
-            # Spin-wait
-            yield()
+            # Spin briefly, then block until data arrives or the channel closes
+            wait_until(() -> ch.head[] != tail || ch.closed[], ch)
             continue
         end
 
@@ -326,6 +439,7 @@ function Base.take!(ch::PipeChannel{T}) where {T}
         # Advance tail
         next_tail = tail == ch.capacity ? 1 : tail + 1
         ch.tail[] = next_tail
+        notify_waiters(ch)
 
         return value
     end
@@ -436,9 +550,10 @@ function Base.put!(ch::PipeChannel{T}, values::AbstractVector{T}) where {T}
             total_space = tail - head - 1
         end
 
-        # No space available - spin-wait
+        # No space available: spin briefly, then block until the consumer frees
+        # a slot or the channel closes
         if total_space <= 0
-            yield()
+            wait_until(() -> ch.tail[] != tail || ch.closed[], ch)
             continue
         end
 
@@ -453,6 +568,7 @@ function Base.put!(ch::PipeChannel{T}, values::AbstractVector{T}) where {T}
 
         # Single atomic update to publish all writes
         ch.head[] = pos
+        notify_waiters(ch)
         offset += n_to_write
     end
 
@@ -538,8 +654,8 @@ function Base.take!(ch::PipeChannel{T}, output::AbstractVector{T}) where {T}
             if ch.closed[] && tail == ch.head[]
                 check_closed_and_throw(ch)
             end
-            # Spin-wait for data
-            yield()
+            # Spin briefly, then block until data arrives or the channel closes
+            wait_until(() -> ch.head[] != tail || ch.closed[], ch)
             continue
         end
 
@@ -561,6 +677,7 @@ function Base.take!(ch::PipeChannel{T}, output::AbstractVector{T}) where {T}
 
         # Single atomic update to release all read slots
         ch.tail[] = pos
+        notify_waiters(ch)
         offset += n_to_read
     end
 
