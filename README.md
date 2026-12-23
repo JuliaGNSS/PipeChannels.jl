@@ -4,13 +4,13 @@
 [![Dev](https://img.shields.io/badge/docs-dev-blue.svg)](https://JuliaGNSS.github.io/PipeChannels.jl/dev/)
 [![Build Status](https://github.com/JuliaGNSS/PipeChannels.jl/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JuliaGNSS/PipeChannels.jl/actions/workflows/ci.yml?query=branch%3Amain)
 
-A lock-free single-producer single-consumer (SPSC) channel for Julia.
+A single-producer single-consumer (SPSC) channel for Julia, with a lock-free, allocation-free fast path.
 
 ## Why PipeChannels?
 
 Julia's built-in `Channel` type is excellent for general-purpose concurrent programming, but it allocates memory on every `put!` and `take!` operation due to its task scheduling and condition variable infrastructure. This is usually fine, but in **real-time applications** where consistent latency matters (such as SDR signal processing, audio processing, or high-frequency trading), these allocations can trigger garbage collection pauses at unpredictable times.
 
-`PipeChannel` solves this by using a lock-free ring buffer with atomic operations. The trade-off is that it only supports **exactly one producer thread and one consumer thread** - but for many streaming pipelines, this is exactly the pattern you need.
+`PipeChannel` solves this by using a ring buffer with atomic operations: as long as neither side has to wait, `put!` and `take!` take no locks and allocate nothing. A side that has to wait, because the buffer is full or empty, spins briefly and then blocks, so it uses no CPU while it waits. The trade-off is that it only supports **exactly one producer thread and one consumer thread** - but for many streaming pipelines, this is exactly the pattern you need.
 
 ### Performance
 

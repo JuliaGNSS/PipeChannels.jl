@@ -479,4 +479,288 @@ using PipeChannels
         end
     end
 
+    # Poll `cond` until it holds or `timeout` seconds pass.
+    function wait_for(cond; timeout=10.0)
+        t0 = time()
+        while !cond()
+            time() - t0 > timeout && return false
+            sleep(0.001)
+        end
+        return true
+    end
+
+    # A task that waits longer than the bounded spin must block on the
+    # channel's condition (registering in `waiters`) instead of spinning.
+    is_blocked(ch) = ch.waiters[] > 0
+
+    @testset "Blocking" begin
+        @testset "take! blocks when empty and wakes on put!" begin
+            ch = PipeChannel{Int}(4)
+            consumer = Threads.@spawn take!(ch)
+            @test wait_for(() -> is_blocked(ch))
+            put!(ch, 7)
+            @test fetch(consumer) == 7
+            @test !is_blocked(ch)
+        end
+
+        @testset "wait blocks when empty and wakes on put!" begin
+            ch = PipeChannel{Int}(4)
+            waiter = Threads.@spawn wait(ch)
+            @test wait_for(() -> is_blocked(ch))
+            put!(ch, 1)
+            wait(waiter)
+            @test take!(ch) == 1
+        end
+
+        @testset "put! blocks when full and wakes on take!" begin
+            ch = PipeChannel{Int}(2)
+            put!(ch, 1)
+            put!(ch, 2)
+            producer = Threads.@spawn put!(ch, 3)
+            @test wait_for(() -> is_blocked(ch))
+            @test take!(ch) == 1
+            wait(producer)
+            @test take!(ch) == 2
+            @test take!(ch) == 3
+        end
+
+        @testset "A blocked producer resumes once one slot is free" begin
+            # Request/reply: the consumer can free only as many request slots
+            # as it can send replies, so a producer that waited for more than
+            # one free slot would deadlock here.
+            n = 1000
+            req = PipeChannel{Int}(8)
+            rep = PipeChannel{Int}(2)
+            producer = Threads.@spawn begin
+                s = 0
+                for i in 1:n
+                    put!(req, i)
+                    while isready(rep)
+                        s += take!(rep)
+                    end
+                end
+                close(req)
+                for r in rep
+                    s += r
+                end
+                s
+            end
+            consumer = Threads.@spawn begin
+                for r in req
+                    Libc.systemsleep(20e-6)
+                    put!(rep, r)
+                end
+                close(rep)
+            end
+            done = timedwait(() -> istaskdone(producer) && istaskdone(consumer), 30.0) === :ok
+            done || (close(req); close(rep))
+            @test done
+            done && @test fetch(producer) == n * (n + 1) ÷ 2
+        end
+
+        @testset "Batch operations block and wake" begin
+            ch = PipeChannel{Int}(2)
+            consumer = Threads.@spawn take!(ch, 3)
+            @test wait_for(() -> is_blocked(ch))
+            put!(ch, [1, 2, 3])
+            @test fetch(consumer) == [1, 2, 3]
+
+            put!(ch, [1, 2])
+            producer = Threads.@spawn put!(ch, [3, 4])
+            @test wait_for(() -> is_blocked(ch))
+            @test take!(ch, 4) == [1, 2, 3, 4]
+            wait(producer)
+        end
+
+        @testset "close wakes blocked tasks" begin
+            ch = PipeChannel{Int}(2)
+            consumer = Threads.@spawn take!(ch)
+            @test wait_for(() -> is_blocked(ch))
+            close(ch)
+            @test_throws TaskFailedException wait(consumer)
+            @test consumer.result isa InvalidStateException
+
+            ch = PipeChannel{Int}(2)
+            waiter = Threads.@spawn wait(ch)
+            @test wait_for(() -> is_blocked(ch))
+            close(ch)
+            @test_throws TaskFailedException wait(waiter)
+            @test waiter.result isa InvalidStateException
+
+            ch = PipeChannel{Int}(1)
+            put!(ch, 1)
+            producer = Threads.@spawn put!(ch, 2)
+            @test wait_for(() -> is_blocked(ch))
+            close(ch)
+            @test_throws TaskFailedException wait(producer)
+            @test producer.result isa InvalidStateException
+
+            # A bound task's failure reaches a blocked consumer
+            ch = PipeChannel{Int}(2)
+            consumer = Threads.@spawn take!(ch)
+            @test wait_for(() -> is_blocked(ch))
+            failing = @async (sleep(0.01); error("producer failed"))
+            bind(ch, failing)
+            @test_throws TaskFailedException wait(consumer)
+            @test consumer.result isa TaskFailedException
+        end
+
+        @testset "No lost wake-ups under frequent blocking" begin
+            # Pace the producer so that the consumer runs out of spins and blocks
+            # on many hand-offs, then check every item arrives. A lost wake-up
+            # would hang, so give up after a timeout instead of waiting forever.
+            # The race it guards against needs at least 2 threads, but the test
+            # also runs on 1 thread so that the blocking paths are always covered.
+            for (capacity, n) in ((1, 2000), (4, 2000))
+                ch = PipeChannel{Int}(capacity)
+                producer = Threads.@spawn begin
+                    for i in 1:n
+                        i % 8 == 0 && Libc.systemsleep(20e-6)
+                        put!(ch, i)
+                    end
+                    close(ch)
+                end
+                consumer = Threads.@spawn begin
+                    s = 0
+                    for (j, v) in enumerate(ch)
+                        j % 16 == 0 && Libc.systemsleep(20e-6)
+                        s += v
+                    end
+                    s
+                end
+                @test timedwait(() -> istaskdone(consumer), 60.0) === :ok
+                @test fetch(consumer) == n * (n + 1) ÷ 2
+                wait(producer)
+            end
+        end
+
+        @testset "No lost wake-ups with a slow consumer" begin
+            # A producer that outpaces the consumer finds the buffer full on
+            # almost every `put!` and blocks, which races the consumer's
+            # decision whether to wake it. Run with and without spinning, and
+            # with single and batched `put!`.
+            pause = PipeChannels.PAUSE_ITERATIONS[]
+            yield_its = PipeChannels.YIELD_ITERATIONS[]
+            try
+                for spin in (true, false), capacity in (1, 4), batched in (false, true)
+                    PipeChannels.PAUSE_ITERATIONS[] = spin ? pause : 0
+                    PipeChannels.YIELD_ITERATIONS[] = spin ? yield_its : 0
+                    n = 1000
+                    ch = PipeChannel{Int}(capacity)
+                    producer = Threads.@spawn begin
+                        if batched
+                            for i in 1:2:n
+                                put!(ch, [i, i + 1])
+                            end
+                        else
+                            for i in 1:n
+                                put!(ch, i)
+                            end
+                        end
+                        close(ch)
+                    end
+                    consumer = Threads.@spawn begin
+                        s = 0
+                        for v in ch
+                            Libc.systemsleep(10e-6)
+                            s += v
+                        end
+                        s
+                    end
+                    done = timedwait(() -> istaskdone(producer) && istaskdone(consumer), 30.0) === :ok
+                    done || close(ch)
+                    @test done
+                    done && @test fetch(consumer) == n * (n + 1) ÷ 2
+                end
+            finally
+                PipeChannels.PAUSE_ITERATIONS[] = pause
+                PipeChannels.YIELD_ITERATIONS[] = yield_its
+            end
+        end
+
+        @testset "@async pair on one thread hands off without pausing" begin
+            # `@async` tasks are sticky, so the other side runs only when this
+            # one yields. With a huge pause budget, a sticky task that paused
+            # would take about 13 ms per hand-off; yielding keeps 1000
+            # hand-offs well under 5 s.
+            pause = PipeChannels.PAUSE_ITERATIONS[]
+            PipeChannels.PAUSE_ITERATIONS[] = 1_000_000
+            try
+                n = 1000
+                runner = Threads.@spawn begin
+                    a = PipeChannel{Int}(1)
+                    b = PipeChannel{Int}(1)
+                    echo = @async for _ in 1:n
+                        put!(b, take!(a))
+                    end
+                    s = 0
+                    for i in 1:n
+                        put!(a, i)
+                        s += take!(b)
+                    end
+                    wait(echo)
+                    s
+                end
+                @test timedwait(() -> istaskdone(runner), 5.0) === :ok
+                istaskdone(runner) && @test fetch(runner) == n * (n + 1) ÷ 2
+            finally
+                PipeChannels.PAUSE_ITERATIONS[] = pause
+            end
+        end
+
+        @testset "No lost wake-ups when every wait blocks" begin
+            # With spinning disabled every empty or full check blocks, so the
+            # waiter's registration races the notifier's index update on almost
+            # every hand-off. Without a correct fence pair this hangs within a
+            # few thousand hand-offs. On a hang, close the channels so that the
+            # stuck tasks exit, and fail.
+            yield_its = PipeChannels.YIELD_ITERATIONS[]
+            pause = PipeChannels.PAUSE_ITERATIONS[]
+            PipeChannels.YIELD_ITERATIONS[] = 0
+            PipeChannels.PAUSE_ITERATIONS[] = 0
+            try
+                n = 20_000
+                for trial in 1:4
+                    ch = PipeChannel{Int}(1)
+                    batched = iseven(trial)
+                    producer = Threads.@spawn begin
+                        if batched
+                            for i in 1:2:n
+                                put!(ch, [i, i + 1])
+                            end
+                        else
+                            for i in 1:n
+                                put!(ch, i)
+                            end
+                        end
+                        close(ch)
+                    end
+                    consumer = Threads.@spawn begin
+                        s = 0
+                        if batched
+                            out = Vector{Int}(undef, 2)
+                            for _ in 1:(n ÷ 2)
+                                take!(ch, out)
+                                s += sum(out)
+                            end
+                        else
+                            for v in ch
+                                s += v
+                            end
+                        end
+                        s
+                    end
+                    done = timedwait(() -> istaskdone(producer) && istaskdone(consumer), 30.0) === :ok
+                    done || close(ch)
+                    @test done
+                    done && @test fetch(consumer) == n * (n + 1) ÷ 2
+                    done || break
+                end
+            finally
+                PipeChannels.YIELD_ITERATIONS[] = yield_its
+                PipeChannels.PAUSE_ITERATIONS[] = pause
+            end
+        end
+    end
+
 end
